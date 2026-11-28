@@ -1,0 +1,75 @@
+# Piano Post
+
+Calendario verticale per organizzare i post social del team. Oggi è la prima riga e i giorni successivi seguono sotto.
+
+| Giorno | Da editare | Reference | Finito | Commenti e note |
+|---|---|---|---|---|
+
+Quando aggiungi un file a un giorno, l'app crea automaticamente su Google Drive, nella cartella condivisa, questa struttura:
+
+```
+Cartella condivisa/
+└── 2026-11-27/
+    ├── 1 - Da editare/
+    ├── 2 - Reference/
+    ├── 3 - Finito/
+    └── commenti.json
+```
+
+Tutti i dati (video e commenti) stanno su Drive: chiunque nel team acceda con il proprio account Google vede le stesse cose. I dati vengono ricaricati ogni 2 minuti oppure con il pulsante **Aggiorna**.
+
+---
+
+## Configurazione (una sola volta, circa 10 minuti)
+
+### 1. Crea il progetto Google Cloud
+1. Vai su <https://console.cloud.google.com/> e crea un nuovo progetto, ad esempio "Piano Post".
+2. Apri **API e servizi → Libreria**, cerca **Google Drive API** e premi **Abilita**.
+
+### 2. Configura la schermata di consenso OAuth
+1. Apri **API e servizi → Schermata consenso OAuth** (oppure **Google Auth Platform**).
+2. Tipo utente: **Esterno**. Inserisci il nome dell'app e la tua email.
+3. Nella sezione **Utenti di test** (Pubblico / Audience) aggiungi l'indirizzo Gmail **di ogni membro del team**. Chi non è in questa lista non può accedere.
+
+### 3. Crea l'ID client
+1. Apri **API e servizi → Credenziali → Crea credenziali → ID client OAuth**.
+2. Tipo di applicazione: **Applicazione web**.
+3. In **Origini JavaScript autorizzate** aggiungi `http://localhost:8080`.
+4. Copia l'**ID client** (finisce con `.apps.googleusercontent.com`).
+
+### 4. Prepara la cartella condivisa su Drive
+1. Crea una cartella su Google Drive, ad esempio "Post Social".
+2. Condividila con il team come **Editor**.
+3. Apri la cartella e copia l'ID dall'indirizzo: `https://drive.google.com/drive/folders/`**`QUESTO_È_L_ID`**
+
+### 5. Compila `config.js`
+Inserisci `CLIENT_ID` e `ROOT_FOLDER_ID`.
+
+### 6. Avvia
+Fai doppio clic su **`avvia.bat`**. Il browser si apre su `http://localhost:8080`. Premi **Accedi con Google**.
+
+> Al primo accesso Google mostra l'avviso "App non verificata": è normale per un'app privata in modalità test. Clicca **Avanzate → Vai a Piano Post**.
+
+---
+
+## Uso
+- **Aggiungere video**: trascina i file nella cella oppure premi **+ Aggiungi file**. Una barra mostra l'avanzamento del caricamento.
+- **Aprire un video**: clicca sul nome per aprirlo in Google Drive.
+- **Eliminare un video**: premi ✕. Il file finisce nel cestino di Drive e si può recuperare.
+- **Note**: scrivi nella colonna dei commenti e premi Invio. Usa Maiusc+Invio per andare a capo. Puoi eliminare solo le tue note.
+- **📁 Apri cartella**: apre la cartella del giorno su Drive.
+- **Mostra altri giorni**: in fondo alla pagina, aggiunge altri 30 giorni.
+
+## Uso da parte del team
+Ogni collega può usare l'app in due modi:
+- copia questa cartella sul proprio PC e avvia `avvia.bat` (deve avere Python installato);
+- oppure pubblichi l'app online (GitHub Pages, Netlify…) e aggiungi quell'indirizzo alle **Origini JavaScript autorizzate** del passo 3.
+
+## File del progetto
+| File | Contenuto |
+|---|---|
+| `index.html` | struttura della pagina |
+| `style.css` | grafica (con tema scuro automatico) |
+| `app.js` | logica: accesso Google, calendario, caricamenti, commenti |
+| `config.js` | le tue impostazioni |
+| `avvia.bat` | avvia il server locale |

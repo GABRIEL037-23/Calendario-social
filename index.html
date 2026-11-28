@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Piano Post</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+  <script src="config.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">▦</span>
+      <h1>Piano Post</h1>
+    </div>
+    <div class="top-actions">
+      <span id="status" class="status"></span>
+      <button id="btn-refresh" class="btn ghost" hidden title="Ricarica da Google Drive">⟳ Aggiorna</button>
+      <a id="btn-root" class="btn ghost" hidden target="_blank" rel="noopener" title="Apri la cartella condivisa">📁 Cartella Drive</a>
+      <span id="user" class="user" hidden></span>
+      <button id="btn-logout" class="btn ghost" hidden>Esci</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- Configurazione mancante -->
+    <section id="screen-setup" class="screen" hidden>
+      <div class="card">
+        <h2>Configurazione necessaria</h2>
+        <p>Apri il file <code>config.js</code> e inserisci <strong>CLIENT_ID</strong> e
+          <strong>ROOT_FOLDER_ID</strong>. Le istruzioni passo per passo sono in <code>README.md</code>.</p>
+      </div>
+    </section>
+
+    <!-- Accesso -->
+    <section id="screen-login" class="screen" hidden>
+      <div class="card">
+        <h2>Accedi</h2>
+        <p>Accedi con l'account Google che ha accesso alla cartella condivisa del team.</p>
+        <button id="btn-login" class="btn primary">Accedi con Google</button>
+      </div>
+    </section>
+
+    <!-- Calendario -->
+    <section id="screen-app" hidden>
+      <div class="table-wrap">
+        <div class="table">
+          <div class="row head">
+            <div class="cell">Giorno</div>
+            <div class="cell">Da editare</div>
+            <div class="cell">Reference</div>
+            <div class="cell">Finito</div>
+            <div class="cell">Commenti e note</div>
+          </div>
+          <div id="rows"></div>
+        </div>
+      </div>
+      <div class="more">
+        <button id="btn-more" class="btn">Mostra altri giorni</button>
+      </div>
+    </section>
+  </main>
+
+  <div id="toasts" class="toasts"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
