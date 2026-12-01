@@ -11,8 +11,15 @@ window.APP_CONFIG = {
   // https://drive.google.com/drive/folders/QUESTO_E_L_ID
   ROOT_FOLDER_ID: 'INSERISCI_QUI_L_ID_DELLA_CARTELLA',
 
-  // Quanti giorni mostrare all'apertura (a partire da oggi).
-  DAYS_TO_SHOW: 30,
+  // Quanti giorni caricare all'apertura (a partire da oggi). Meno giorni = meno chiamate a Drive.
+  INITIAL_DAYS: 14,
+
+  // Quanti giorni aggiunge il pulsante "Mostra altri giorni".
+  MORE_DAYS: 30,
+
+  // (Opzionale) liste personalizzate per i "Dettagli post".
+  // PLATFORMS: ['Instagram', 'TikTok', 'YouTube'],
+  // STATUSES: ['Idea', 'In lavorazione', 'Da approvare', 'Approvato', 'Pubblicato'],
 
   // Ogni quanti secondi ricaricare i dati da Drive per vedere le modifiche
   // dei colleghi (0 = mai, solo con il pulsante "Aggiorna").

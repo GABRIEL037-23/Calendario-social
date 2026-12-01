@@ -5,7 +5,7 @@ Calendario verticale per organizzare i post social del team. Oggi è la prima ri
 | Giorno | Da editare | Reference | Finito | Commenti e note |
 |---|---|---|---|---|
 
-Quando aggiungi un file a un giorno, l'app crea automaticamente su Google Drive, nella cartella condivisa, questa struttura:
+Le cartelle vengono create solo quando servono (la sottocartella di una colonna alla prima aggiunta di un file, `meta.json` alla prima nota). Struttura sulla cartella condivisa:
 
 ```
 Cartella condivisa/
@@ -13,8 +13,10 @@ Cartella condivisa/
     ├── 1 - Da editare/
     ├── 2 - Reference/
     ├── 3 - Finito/
-    └── commenti.json
+    └── meta.json        (note + piattaforma, caption, stato)
 ```
+
+Se nel giorno esiste solo il vecchio `commenti.json`, viene letto normalmente; alla prima modifica l'app crea `meta.json` e lascia `commenti.json` intatto.
 
 Tutti i dati (video e commenti) stanno su Drive: chiunque nel team acceda con il proprio account Google vede le stesse cose. I dati vengono ricaricati ogni 2 minuti oppure con il pulsante **Aggiorna**.
 
@@ -70,6 +72,6 @@ Ogni collega può usare l'app in due modi:
 |---|---|
 | `index.html` | struttura della pagina |
 | `style.css` | grafica (con tema scuro automatico) |
-| `app.js` | logica: accesso Google, calendario, caricamenti, commenti |
+| `app.js` | logica: accesso Google, calendario, upload, drag & drop, anteprima, note e metadati |
 | `config.js` | le tue impostazioni |
 | `avvia.bat` | avvia il server locale |

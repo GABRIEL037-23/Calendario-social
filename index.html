@@ -62,6 +62,16 @@
     </section>
   </main>
 
+  <!-- Anteprima media (lightbox) -->
+  <dialog id="lightbox" aria-labelledby="lightbox-title">
+    <div class="lb-head">
+      <strong id="lightbox-title" class="lb-title"></strong>
+      <a id="lightbox-drive" class="btn ghost" target="_blank" rel="noopener">Apri su Drive ↗</a>
+      <button id="lightbox-close" class="btn ghost" aria-label="Chiudi anteprima">✕</button>
+    </div>
+    <div id="lightbox-body" class="lb-body"></div>
+  </dialog>
+
   <div id="toasts" class="toasts"></div>
 
   <script src="app.js"></script>

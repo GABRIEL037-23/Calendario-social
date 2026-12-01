@@ -1,36 +1,66 @@
 /* Piano Post — calendario verticale dei contenuti, con Google Drive come archivio condiviso.
  *
- * Struttura creata su Drive (dentro ROOT_FOLDER_ID):
+ * Struttura su Drive (dentro ROOT_FOLDER_ID). Le cartelle vengono create SOLO quando servono:
  *   2026-11-27/
- *     1 - Da editare/   ← colonna "Da editare"
- *     2 - Reference/    ← colonna "Reference"
- *     3 - Finito/       ← colonna "Finito"
- *     commenti.json     ← colonna "Commenti e note"
+ *     1 - Da editare/   ← colonna "Da editare"   (creata al primo file)
+ *     2 - Reference/    ← colonna "Reference"    (creata al primo file)
+ *     3 - Finito/       ← colonna "Finito"       (creata al primo file)
+ *     meta.json         ← note + dettagli del post (creato alla prima nota/modifica)
+ *     commenti.json     ← formato precedente: se meta.json non esiste viene letto per retrocompatibilità
+ *
  * Tutti i dati vivono su Drive: chi ha accesso alla cartella vede le stesse cose.
+ *
+ * Indice del file:
+ *   1. Configurazione e utilità
+ *   2. Autenticazione (token OAuth + rinnovo silenzioso)
+ *   3. Client Drive (retry/backoff, limitatore di concorrenza)
+ *   4. Upload resumable a chunk
+ *   5. Stato e cartelle on-demand
+ *   6. Sincronizzazione (query raggruppate + cache)
+ *   7. File: upload, spostamento (drag & drop), cestino
+ *   8. Metadati del giorno (meta.json) senza race condition
+ *   9. Anteprima (lightbox)
+ *  10. Interfaccia
+ *  11. Avvio
  */
 (() => {
   'use strict';
 
+  // ================================================================ 1. CONFIG E UTILITÀ
   const CFG = window.APP_CONFIG || {};
   const ROOT = CFG.ROOT_FOLDER_ID;
   const SCOPES = 'https://www.googleapis.com/auth/drive';
   const API = 'https://www.googleapis.com/drive/v3';
   const UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3/files';
   const FOLDER_MIME = 'application/vnd.google-apps.folder';
-  const NOTES_FILE = 'commenti.json';
+  const META_FILE = 'meta.json';
+  const LEGACY_NOTES_FILE = 'commenti.json';
   const FILE_FIELDS = 'id,name,mimeType,size,webViewLink,iconLink,createdTime,parents';
+
   const COLUMNS = [
     { key: 'edit',  label: 'Da editare', folder: '1 - Da editare' },
     { key: 'ref',   label: 'Reference',  folder: '2 - Reference' },
     { key: 'final', label: 'Finito',     folder: '3 - Finito' },
   ];
-  const PAGE_DAYS = Number(CFG.DAYS_TO_SHOW) || 30;
 
-  // ------------------------------------------------------------------ utilità
+  // Valori selezionabili nei "Dettagli post" (estendibili: basta aggiungere voci).
+  const PLATFORMS = CFG.PLATFORMS || ['Instagram', 'TikTok', 'YouTube', 'Facebook', 'LinkedIn', 'X', 'Altro'];
+  const STATUSES = CFG.STATUSES || ['Idea', 'In lavorazione', 'Da approvare', 'Approvato', 'Pubblicato'];
+
+  const INITIAL_DAYS = Number(CFG.INITIAL_DAYS) || Number(CFG.DAYS_TO_SHOW) || 14;
+  const MORE_DAYS = Number(CFG.MORE_DAYS) || 30;
+
+  const MAX_RETRIES = 5;          // tentativi su 429 / 5xx / errori di rete
+  const MAX_PARALLEL = 6;         // richieste Drive contemporanee
+  const UPLOAD_CHUNK = 8 * 1024 * 1024; // deve essere multiplo di 256 KB
+  const QUERY_CHUNK = 25;         // quanti nomi/ID mettere in una singola query `q`
+
   const $ = (sel) => document.querySelector(sel);
   const qs = (o) => new URLSearchParams(o).toString();
   const qEsc = (s) => String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
   const uid = () => (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const chunks = (arr, n) => Array.from({ length: Math.ceil(arr.length / n) }, (_, i) => arr.slice(i * n, i * n + n));
 
   function el(tag, attrs = {}, ...children) {
     const n = document.createElement(tag);
@@ -59,8 +89,7 @@
   }
 
   function fmtTime(iso) {
-    const d = new Date(iso);
-    return d.toLocaleString('it-IT', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+    return new Date(iso).toLocaleString('it-IT', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
   }
 
   function toast(msg, isError = false) {
@@ -83,13 +112,42 @@
     return inflight.get(k);
   }
 
-  // ---------------------------------------------------------- autenticazione
+  // Coda per chiave: le operazioni con la stessa chiave girano una dopo l'altra, mai in parallelo.
+  const queues = new Map();
+  function enqueue(k, fn) {
+    const prev = queues.get(k) || Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    queues.set(k, next);
+    next.catch(() => {}).finally(() => { if (queues.get(k) === next) queues.delete(k); });
+    return next;
+  }
+
+  // Limitatore di concorrenza: al massimo `max` funzioni async attive insieme.
+  function createLimiter(max) {
+    let active = 0;
+    const waiting = [];
+    const pump = () => {
+      if (active >= max || !waiting.length) return;
+      active++;
+      const { fn, resolve, reject } = waiting.shift();
+      fn().then(resolve, reject).finally(() => { active--; pump(); });
+    };
+    return (fn) => new Promise((resolve, reject) => { waiting.push({ fn, resolve, reject }); pump(); });
+  }
+  const limit = createLimiter(MAX_PARALLEL);
+
+  // Attesa crescente con jitter: 0.8s, 1.6s, 3.2s… (max 20s).
+  const backoff = (attempt) => Math.min(20000, 800 * 2 ** attempt) + Math.random() * 400;
+
+  // ================================================================ 2. AUTENTICAZIONE
   let tokenClient = null;
   let accessToken = null;
   let tokenExpiry = 0;
   let pending = null;
   let tokenPromise = null;
   let me = { name: '', email: '' };
+
+  class SessionError extends Error {}
 
   function initAuth() {
     tokenClient = google.accounts.oauth2.initTokenClient({
@@ -100,6 +158,7 @@
         if (!p) return;
         if (r.error) return p.reject(new Error(r.error_description || r.error));
         accessToken = r.access_token;
+        // Scade dopo ~1 ora: 60 secondi di margine per rinnovarlo prima.
         tokenExpiry = Date.now() + (Number(r.expires_in || 3600) - 60) * 1000;
         p.resolve();
       },
@@ -110,31 +169,90 @@
     });
   }
 
+  // Una sola richiesta di token alla volta: le chiamate concorrenti condividono la stessa promessa.
   function requestToken(prompt = '') {
     if (tokenPromise) return tokenPromise;
     tokenPromise = new Promise((resolve, reject) => {
       pending = { resolve, reject };
-      tokenClient.requestAccessToken({ prompt });
+      const cfg = { prompt };
+      if (me.email) cfg.login_hint = me.email; // aiuta il rinnovo silenzioso
+      tokenClient.requestAccessToken(cfg);
     }).finally(() => { tokenPromise = null; });
     return tokenPromise;
   }
 
   async function ensureToken() {
-    if (!accessToken || Date.now() > tokenExpiry) await requestToken('');
+    if (!accessToken || Date.now() > tokenExpiry) await refreshToken();
   }
 
-  // ------------------------------------------------------------ Drive API
-  async function authFetch(url, opts = {}, retry = true) {
-    await ensureToken();
-    const headers = Object.assign({}, opts.headers, { Authorization: `Bearer ${accessToken}` });
-    const res = await fetch(url, Object.assign({}, opts, { headers }));
-    if (res.status === 401 && retry) { accessToken = null; return authFetch(url, opts, false); }
-    if (!res.ok) {
-      let msg = `Errore Google Drive (${res.status})`;
-      try { const j = await res.json(); if (j.error && j.error.message) msg = j.error.message; } catch (_) {}
-      throw new Error(msg);
+  // Rinnovo silenzioso. Se fallisce (cookie bloccati, popup bloccato…) l'utente deve riaccedere.
+  async function refreshToken() {
+    try {
+      await requestToken('');
+    } catch (e) {
+      throw new SessionError('Sessione scaduta: accedi di nuovo con Google');
     }
-    return res;
+  }
+
+  // ================================================================ 3. CLIENT DRIVE
+  const isIdempotent = (opts) => !opts.method || ['GET', 'PUT', 'PATCH', 'DELETE'].includes(opts.method.toUpperCase());
+
+  /** Errore leggibile dalla risposta JSON di Drive. */
+  async function toError(res) {
+    let msg = `Errore Google Drive (${res.status})`;
+    try { const j = await res.json(); if (j.error && j.error.message) msg = j.error.message; } catch (_) {}
+    return new Error(msg);
+  }
+
+  /** 429, 5xx e 403 per limiti di frequenza sono temporanei e quindi ritentabili. */
+  async function isRetryable(res) {
+    if (res.status === 429 || res.status >= 500) return true;
+    if (res.status !== 403) return false;
+    try {
+      const j = await res.clone().json();
+      const reasons = ((j.error && j.error.errors) || []).map((x) => x.reason);
+      return reasons.some((r) => /rateLimitExceeded|userRateLimitExceeded|sharingRateLimitExceeded|backendError/i.test(r));
+    } catch (_) { return false; }
+  }
+
+  function retryAfterMs(res) {
+    const h = Number(res.headers.get('Retry-After'));
+    return h > 0 ? h * 1000 : null;
+  }
+
+  /**
+   * fetch autenticato verso Drive.
+   *  - 401 → rinnova il token in silenzio e ripete la richiesta originale (una sola volta);
+   *  - 429 / 5xx / rate limit → backoff esponenziale rispettando Retry-After.
+   * I body usati (stringhe, Blob, File) sono riutilizzabili, quindi il retry non perde l'azione.
+   */
+  async function authFetch(url, opts = {}) {
+    let refreshed = false;
+    for (let attempt = 0; ; attempt++) {
+      await ensureToken();
+      const usedToken = accessToken;
+      const headers = Object.assign({}, opts.headers, { Authorization: `Bearer ${usedToken}` });
+      let res;
+      try {
+        res = await limit(() => fetch(url, Object.assign({}, opts, { headers })));
+      } catch (netErr) {
+        if (isIdempotent(opts) && attempt < MAX_RETRIES) { await sleep(backoff(attempt)); continue; }
+        throw new Error('Errore di rete: controlla la connessione');
+      }
+
+      if (res.status === 401 && !refreshed) {
+        refreshed = true;
+        // Se un'altra richiesta ha già rinnovato il token, basta riprovare con quello nuovo.
+        if (accessToken === usedToken) { accessToken = null; await refreshToken(); }
+        continue;
+      }
+      if (attempt < MAX_RETRIES && await isRetryable(res)) {
+        await sleep(retryAfterMs(res) ?? backoff(attempt));
+        continue;
+      }
+      if (!res.ok) throw await toError(res);
+      return res;
+    }
   }
 
   async function api(path, { method = 'GET', params = {}, body } = {}) {
@@ -162,14 +280,13 @@
     return out;
   }
 
+  /** File/cartelle contenuti in più cartelle, con una query ogni QUERY_CHUNK genitori. */
   async function listChildren(parentIds, fields) {
-    const out = [];
-    for (let i = 0; i < parentIds.length; i += 30) {
-      const chunk = parentIds.slice(i, i + 30);
+    const parts = await Promise.all(chunks(parentIds, QUERY_CHUNK).map((chunk) => {
       const q = `(${chunk.map((id) => `'${qEsc(id)}' in parents`).join(' or ')}) and trashed=false`;
-      out.push(...(await listAll(q, fields)));
-    }
-    return out;
+      return listAll(q, fields);
+    }));
+    return parts.flat();
   }
 
   async function findOrCreateFolder(name, parentId) {
@@ -180,37 +297,88 @@
     return f.id;
   }
 
+  /** Corpo `multipart/related` (metadati JSON + contenuto) per creare/aggiornare un file in una sola chiamata. */
+  function multipartBody(metadata, content, mime) {
+    const b = 'pp' + uid().replace(/-/g, '');
+    return {
+      contentType: `multipart/related; boundary=${b}`,
+      body: `--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n` +
+            `--${b}\r\nContent-Type: ${mime}\r\n\r\n${content}\r\n--${b}--`,
+    };
+  }
+
+  // ================================================================ 4. UPLOAD RESUMABLE
+  /** PUT via XHR (serve per l'evento di progresso sui byte realmente inviati). Non lancia mai: status 0 = errore di rete. */
+  function xhrPut(url, body, contentRange, onBytes) {
+    return new Promise((resolve) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('PUT', url);
+      if (contentRange) xhr.setRequestHeader('Content-Range', contentRange);
+      if (onBytes) xhr.upload.onprogress = (e) => { if (e.lengthComputable) onBytes(e.loaded); };
+      xhr.onload = () => resolve({ status: xhr.status, text: xhr.responseText, range: xhr.getResponseHeader('Range') });
+      xhr.onerror = xhr.ontimeout = () => resolve({ status: 0 });
+      xhr.send(body);
+    });
+  }
+
+  // L'header "Range: bytes=0-N" indica quanti byte Drive ha ricevuto; senza header = nessuno.
+  const receivedBytes = (range, fallback) => {
+    const m = /bytes=0-(\d+)/.exec(range || '');
+    return m ? Number(m[1]) + 1 : fallback;
+  };
+
+  /**
+   * Upload "resumable" a chunk da 8 MB. Il progresso è calcolato sui byte caricati.
+   * Su errori di rete o 5xx chiede a Drive a che punto è la sessione e riprende da lì.
+   */
   async function resumableUpload(file, parentId, onProgress) {
     const init = await authFetch(`${UPLOAD_API}?${qs({ uploadType: 'resumable', supportsAllDrives: 'true', fields: FILE_FIELDS })}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json; charset=UTF-8',
         'X-Upload-Content-Type': file.type || 'application/octet-stream',
+        'X-Upload-Content-Length': String(file.size),
       },
       body: JSON.stringify({ name: file.name, parents: [parentId] }),
     });
-    const location = init.headers.get('Location');
-    if (!location) throw new Error('Impossibile avviare il caricamento su Drive');
-    return new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open('PUT', location);
-      xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
-      xhr.onload = () => (xhr.status >= 200 && xhr.status < 300)
-        ? resolve(JSON.parse(xhr.responseText))
-        : reject(new Error(`Caricamento di "${file.name}" non riuscito (${xhr.status})`));
-      xhr.onerror = () => reject(new Error(`Errore di rete durante il caricamento di "${file.name}"`));
-      xhr.send(file);
-    });
+    const session = init.headers.get('Location');
+    if (!session) throw new Error('Impossibile avviare il caricamento su Drive');
+
+    const total = file.size;
+    let offset = 0;
+    let failures = 0;
+    while (true) {
+      const end = Math.min(offset + UPLOAD_CHUNK, total);
+      const range = total ? `bytes ${offset}-${end - 1}/${total}` : null; // file vuoto: nessun Content-Range
+      const r = await xhrPut(session, file.slice(offset, end), range,
+        (loaded) => onProgress(total ? (offset + loaded) / total : 0));
+
+      if (r.status === 200 || r.status === 201) { onProgress(1); return JSON.parse(r.text); }
+      if (r.status === 308) { offset = receivedBytes(r.range, end); failures = 0; continue; }
+
+      // Errore temporaneo: riprendi dall'ultimo byte confermato da Drive.
+      if ((r.status === 0 || r.status === 429 || r.status >= 500) && ++failures <= MAX_RETRIES) {
+        await sleep(backoff(failures));
+        const q = await xhrPut(session, null, `bytes */${total}`);
+        if (q.status === 200 || q.status === 201) { onProgress(1); return JSON.parse(q.text); }
+        if (q.status === 308) offset = receivedBytes(q.range, 0);
+        continue;
+      }
+      throw new Error(`Caricamento di "${file.name}" non riuscito (${r.status || 'rete'})`);
+    }
   }
 
-  // -------------------------------------------------------------- stato
-  let dayCount = PAGE_DAYS;
+  // ================================================================ 5. STATO E CARTELLE ON-DEMAND
+  let dayCount = INITIAL_DAYS;
   const days = new Map();
+
+  const emptyMeta = () => ({ version: 2, notes: [], post: { platform: '', caption: '', status: '' } });
 
   function day(key) {
     if (!days.has(key)) {
       days.set(key, {
-        key, folderId: null, sub: {}, notesId: null, notes: [],
+        key, folderId: null, sub: {},
+        metaId: null, legacyId: null, metaStamp: null, meta: emptyMeta(),
         files: { edit: [], ref: [], final: [] },
         uploads: { edit: [], ref: [], final: [] },
         ui: null,
@@ -219,11 +387,14 @@
     return days.get(key);
   }
 
-  function visibleDates() {
+  function dateAt(i) {
     const t = new Date(); t.setHours(0, 0, 0, 0);
-    return Array.from({ length: dayCount }, (_, i) => { const d = new Date(t); d.setDate(t.getDate() + i); return d; });
+    t.setDate(t.getDate() + i);
+    return t;
   }
+  const visibleKeys = () => Array.from({ length: dayCount }, (_, i) => dateKey(dateAt(i)));
 
+  /** Cartella del giorno: creata solo la prima volta che serve davvero. */
   async function ensureDayFolder(key) {
     const d = day(key);
     if (d.folderId) return d.folderId;
@@ -234,6 +405,7 @@
     });
   }
 
+  /** Sottocartella di una colonna: creata solo quando c'è un file da metterci. */
   async function ensureSubfolder(key, colKey) {
     const d = day(key);
     if (d.sub[colKey]) return d.sub[colKey];
@@ -245,31 +417,40 @@
     });
   }
 
-  // ------------------------------------------------- sincronizzazione Drive
+  // ================================================================ 6. SINCRONIZZAZIONE
   let syncing = false;
+  let resyncQueued = false;
 
-  async function sync() {
-    if (syncing) return;
+  /**
+   * Legge da Drive lo stato dei giorni richiesti con poche query raggruppate:
+   *   1) cartelle dei giorni (per nome, non si lista tutta la root)
+   *   2) contenuto dei giorni (sottocartelle + meta.json/commenti.json)
+   *   3) file dentro le sottocartelle
+   *   4) meta.json solo se è cambiato (confronto su modifiedTime)
+   */
+  async function sync(onlyKeys) {
+    if (syncing) { resyncQueued = true; return; }
     syncing = true;
     setStatus('Sincronizzazione…');
     try {
-      const keys = new Set(visibleDates().map(dateKey));
+      const keys = new Set(onlyKeys || visibleKeys());
+      const newEntry = () => ({ folderId: null, sub: {}, metaFile: null, legacyFile: null, files: { edit: [], ref: [], final: [] } });
 
       // 1) cartelle dei giorni
-      const dayFolders = (await listAll(
-        `'${qEsc(ROOT)}' in parents and mimeType='${FOLDER_MIME}' and trashed=false`, 'id,name'))
-        .filter((f) => keys.has(f.name));
+      const dayFolders = (await Promise.all(chunks([...keys], QUERY_CHUNK).map((names) => listAll(
+        `'${qEsc(ROOT)}' in parents and mimeType='${FOLDER_MIME}' and trashed=false and (${names.map((n) => `name='${qEsc(n)}'`).join(' or ')})`,
+        'id,name')))).flat();
 
       const fresh = new Map();
       const folderToKey = new Map();
       for (const f of dayFolders) {
-        if (!fresh.has(f.name)) fresh.set(f.name, { folderId: f.id, sub: {}, notesId: null, notes: [], files: { edit: [], ref: [], final: [] } });
+        if (!fresh.has(f.name)) { fresh.set(f.name, newEntry()); fresh.get(f.name).folderId = f.id; }
         folderToKey.set(f.id, f.name);
       }
 
-      // 2) sottocartelle delle colonne + file dei commenti
+      // 2) sottocartelle delle colonne + file dei metadati
       const subToCol = new Map();
-      const children = await listChildren([...folderToKey.keys()], 'id,name,mimeType,parents');
+      const children = await listChildren([...folderToKey.keys()], 'id,name,mimeType,parents,modifiedTime');
       for (const c of children) {
         const key = folderToKey.get((c.parents || []).find((p) => folderToKey.has(p)));
         if (!key) continue;
@@ -278,31 +459,44 @@
         if (col && c.mimeType === FOLDER_MIME) {
           if (!entry.sub[col.key]) entry.sub[col.key] = c.id;
           subToCol.set(c.id, [key, col.key]);
-        } else if (c.name === NOTES_FILE && !entry.notesId) {
-          entry.notesId = c.id;
+        } else if (c.name === META_FILE && !entry.metaFile) {
+          entry.metaFile = c;
+        } else if (c.name === LEGACY_NOTES_FILE && !entry.legacyFile) {
+          entry.legacyFile = c;
         }
       }
 
-      // 3) i video dentro le colonne
+      // 3) file dentro le colonne
       const files = await listChildren([...subToCol.keys()], FILE_FIELDS);
       for (const f of files) {
         const ref = subToCol.get((f.parents || []).find((p) => subToCol.has(p)));
         if (ref && f.mimeType !== FOLDER_MIME) fresh.get(ref[0]).files[ref[1]].push(f);
       }
 
-      // 4) commenti
-      await Promise.all([...fresh.values()].filter((e) => e.notesId).map(async (e) => {
-        try { e.notes = await readNotes(e.notesId); } catch (_) { e.notes = []; }
+      // 4) metadati: si riscaricano solo se il file è cambiato rispetto alla cache
+      await Promise.all([...fresh.entries()].map(async ([key, e]) => {
+        const src = e.metaFile || e.legacyFile;
+        if (!src) return;
+        const stamp = `${src.id}:${src.modifiedTime}`;
+        const d = day(key);
+        if (d.metaStamp === stamp) { e.meta = d.meta; e.stamp = stamp; return; }
+        try { e.meta = await readMeta(src.id); e.stamp = stamp; } catch (_) { e.meta = d.meta; e.stamp = d.metaStamp; }
       }));
 
-      // applica allo stato (mantenendo i caricamenti in corso)
+      // applica allo stato (i caricamenti in corso restano intatti)
       for (const key of keys) {
         const d = day(key);
-        const e = fresh.get(key) || { folderId: null, sub: {}, notesId: null, notes: [], files: { edit: [], ref: [], final: [] } };
-        Object.assign(d, { folderId: e.folderId, sub: e.sub, notesId: e.notesId, notes: e.notes, files: e.files });
+        const e = fresh.get(key) || newEntry();
+        Object.assign(d, {
+          folderId: e.folderId, sub: e.sub, files: e.files,
+          metaId: e.metaFile ? e.metaFile.id : null,
+          legacyId: e.legacyFile ? e.legacyFile.id : null,
+          meta: e.meta || emptyMeta(), metaStamp: e.stamp || null,
+        });
         renderDay(key);
         COLUMNS.forEach((c) => renderFiles(key, c.key));
         renderNotes(key);
+        renderMeta(key);
       }
       setStatus('Aggiornato alle ' + new Date().toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' }));
     } catch (e) {
@@ -310,13 +504,14 @@
       fail(e);
     } finally {
       syncing = false;
+      if (resyncQueued) { resyncQueued = false; sync(); }
     }
   }
 
-  // --------------------------------------------------------------- file
+  // ================================================================ 7. FILE
   function addFiles(key, colKey, fileList) {
     const d = day(key);
-    const queue = [...fileList].map((file) => ({ id: uid(), file, pct: 0, bar: null }));
+    const queue = [...fileList].map((file) => ({ id: uid(), file, pct: 0, bar: null, label: null }));
     if (!queue.length) return;
     d.uploads[colKey].push(...queue);
     renderFiles(key, colKey);
@@ -324,10 +519,11 @@
     (async () => {
       for (const up of queue) {
         try {
-          const parent = await ensureSubfolder(key, colKey);
+          const parent = await ensureSubfolder(key, colKey); // solo ora la cartella viene creata
           const meta = await resumableUpload(up.file, parent, (p) => {
             up.pct = p;
             if (up.bar) up.bar.style.width = `${Math.round(p * 100)}%`;
+            if (up.label) up.label.textContent = `${Math.round(p * 100)}%`;
           });
           d.files[colKey].push(meta);
           toast(`Caricato: ${up.file.name}`);
@@ -341,6 +537,35 @@
     })();
   }
 
+  /** Sposta un file in un'altra colonna/giorno: files.update con addParents + removeParents. */
+  async function moveFile(src, toKey, toCol) {
+    const { key: fromKey, colKey: fromCol, file } = src;
+    if (fromKey === toKey && fromCol === toCol) return;
+    const from = day(fromKey);
+    const to = day(toKey);
+    if (file._moving) return;
+    file._moving = true;
+    renderFiles(fromKey, fromCol);
+    try {
+      const dest = await ensureSubfolder(toKey, toCol);          // creata solo se non esiste
+      const oldParents = (file.parents && file.parents.length ? file.parents : [from.sub[fromCol]]).filter(Boolean);
+      const updated = await api(`/files/${file.id}`, {
+        method: 'PATCH',
+        params: { addParents: dest, removeParents: oldParents.join(','), fields: FILE_FIELDS },
+        body: {},
+      });
+      from.files[fromCol] = from.files[fromCol].filter((x) => x.id !== file.id);
+      to.files[toCol].push(updated);
+      toast(`Spostato in "${COLUMNS.find((c) => c.key === toCol).label}"`);
+    } catch (e) {
+      fail(e);
+    } finally {
+      file._moving = false;
+      renderFiles(fromKey, fromCol);
+      renderFiles(toKey, toCol);
+    }
+  }
+
   async function trashFile(key, colKey, f) {
     if (!confirm(`Spostare "${f.name}" nel cestino di Google Drive?`)) return;
     try {
@@ -352,58 +577,172 @@
     } catch (e) { fail(e); }
   }
 
-  // ------------------------------------------------------------ commenti
-  async function readNotes(id) {
-    const res = await authFetch(`${API}/files/${id}?${qs({ alt: 'media', supportsAllDrives: 'true' })}`);
-    try { const j = JSON.parse(await res.text()); return Array.isArray(j) ? j : []; } catch (_) { return []; }
-  }
-
-  async function ensureNotesFile(key) {
-    const d = day(key);
-    if (d.notesId) return d.notesId;
-    const folderId = await ensureDayFolder(key);
-    const found = await listAll(`'${qEsc(folderId)}' in parents and name='${NOTES_FILE}' and trashed=false`, 'id');
-    if (found.length) { d.notesId = found[0].id; return d.notesId; }
-    const f = await api('/files', { method: 'POST', params: { fields: 'id' }, body: { name: NOTES_FILE, mimeType: 'application/json', parents: [folderId] } });
-    d.notesId = f.id;
-    return d.notesId;
-  }
-
-  // Rilegge sempre il file prima di scrivere, così non si sovrascrivono i commenti dei colleghi.
-  function changeNotes(key, mutate) {
-    return once('notes:' + key, async () => {
-      const d = day(key);
-      const id = await ensureNotesFile(key);
-      const notes = mutate(await readNotes(id));
-      await authFetch(`${UPLOAD_API}/${id}?${qs({ uploadType: 'media', supportsAllDrives: 'true' })}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json; charset=UTF-8' },
-        body: JSON.stringify(notes, null, 2),
+  // ================================================================ 8. METADATI (meta.json)
+  /**
+   * Formato meta.json (estendibile: i campi sconosciuti vengono conservati):
+   *   { "version": 2,
+   *     "notes": [{ id, author, email, text, time }],
+   *     "post":  { platform, caption, status } }
+   * Retrocompatibilità: commenti.json era un semplice array di note.
+   */
+  function normalizeMeta(raw) {
+    const base = emptyMeta();
+    if (Array.isArray(raw)) return Object.assign(base, { notes: raw });
+    if (raw && typeof raw === 'object') {
+      return Object.assign(base, raw, {
+        version: 2,
+        notes: Array.isArray(raw.notes) ? raw.notes : [],
+        post: Object.assign(base.post, raw.post || {}),
       });
-      d.notes = notes;
+    }
+    return base;
+  }
+
+  /** Lettura fresca (mai dalla cache del browser). File vuoto = metadati vuoti; JSON rotto = errore, per non sovrascriverlo. */
+  async function readMeta(id) {
+    const res = await authFetch(`${API}/files/${id}?${qs({ alt: 'media', supportsAllDrives: 'true' })}`, { cache: 'no-store' });
+    const text = (await res.text()).trim();
+    if (!text) return emptyMeta();
+    try { return normalizeMeta(JSON.parse(text)); } catch (_) { throw new Error('Il file dei metadati su Drive non è leggibile'); }
+  }
+
+  /** Cerca meta.json (o il vecchio commenti.json) nella cartella del giorno. */
+  async function locateMeta(d, folderId) {
+    const found = await listAll(
+      `'${qEsc(folderId)}' in parents and (name='${META_FILE}' or name='${LEGACY_NOTES_FILE}') and trashed=false`, 'id,name');
+    const meta = found.find((f) => f.name === META_FILE);
+    const legacy = found.find((f) => f.name === LEGACY_NOTES_FILE);
+    d.metaId = meta ? meta.id : null;
+    d.legacyId = legacy ? legacy.id : null;
+  }
+
+  /**
+   * Modifica sicura dei metadati: GET fresco → mutate() sui dati appena letti → PATCH multipart.
+   * Le modifiche dello stesso giorno sono serializzate, così nessuna viene persa.
+   * `mutate` riceve l'oggetto meta e può modificarlo (o restituirne uno nuovo); se lancia, nulla viene scritto.
+   */
+  function changeMeta(key, mutate) {
+    return enqueue('meta:' + key, async () => {
+      const d = day(key);
+      const folderId = await ensureDayFolder(key);
+      if (!d.metaId && !d.legacyId) await locateMeta(d, folderId);
+
+      // 1) lettura fresca dalla fonte più recente (meta.json, altrimenti commenti.json)
+      const sourceId = d.metaId || d.legacyId;
+      const current = sourceId ? await readMeta(sourceId) : emptyMeta();
+
+      // 2) applica la modifica ai dati freschi
+      const next = mutate(current) || current;
+      next.version = 2;
+
+      // 3) salva: PATCH se meta.json esiste, altrimenti lo crea (commenti.json resta intatto)
+      const content = JSON.stringify(next, null, 2);
+      let saved;
+      if (d.metaId) {
+        const { body, contentType } = multipartBody({}, content, 'application/json');
+        saved = await (await authFetch(`${UPLOAD_API}/${d.metaId}?${qs({ uploadType: 'multipart', supportsAllDrives: 'true', fields: 'id,modifiedTime' })}`, {
+          method: 'PATCH', headers: { 'Content-Type': contentType }, body,
+        })).json();
+      } else {
+        const { body, contentType } = multipartBody({ name: META_FILE, mimeType: 'application/json', parents: [folderId] }, content, 'application/json');
+        saved = await (await authFetch(`${UPLOAD_API}?${qs({ uploadType: 'multipart', supportsAllDrives: 'true', fields: 'id,modifiedTime' })}`, {
+          method: 'POST', headers: { 'Content-Type': contentType }, body,
+        })).json();
+        d.metaId = saved.id;
+      }
+      d.meta = next;
+      d.metaStamp = `${saved.id}:${saved.modifiedTime}`;
       renderNotes(key);
+      renderMeta(key);
+      renderDay(key);
     });
   }
 
-  const addNote = (key, text) => changeNotes(key, (n) => n.concat({
-    id: uid(), author: me.name, email: me.email, text, time: new Date().toISOString(),
-  }));
+  const addNote = (key, text) => changeMeta(key, (m) => {
+    m.notes.push({ id: uid(), author: me.name, email: me.email, text, time: new Date().toISOString() });
+    return m;
+  });
 
-  const deleteNote = (key, noteId) => changeNotes(key, (n) => n.filter((x) => x.id !== noteId));
+  // La regola "elimini solo le tue note" è verificata sui dati appena riletti, non su quelli in cache.
+  const deleteNote = (key, noteId) => changeMeta(key, (m) => {
+    const note = m.notes.find((n) => n.id === noteId);
+    if (!note) return m; // già eliminata da qualcun altro
+    if (!me.email || note.email !== me.email) throw new Error('Puoi eliminare solo le tue note');
+    m.notes = m.notes.filter((n) => n.id !== noteId);
+    return m;
+  });
 
-  // ------------------------------------------------------------ interfaccia
-  function renderTable() {
+  const updatePost = (key, patch) => changeMeta(key, (m) => {
+    m.post = Object.assign({}, m.post, patch);
+    return m;
+  });
+
+  // ================================================================ 9. ANTEPRIMA (LIGHTBOX)
+  const canPreview = (f) => /^(image|video)\//.test(f.mimeType) || f.mimeType === 'application/pdf';
+  let previewUrl = null;
+  let previewToken = 0;
+
+  function closePreview() {
+    previewToken++;
+    $('#lightbox-body').textContent = ''; // rimuovere l'iframe ferma subito il video
+    if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
+  }
+
+  function openPreview(f) {
+    const dlg = $('#lightbox');
+    const body = $('#lightbox-body');
+    const token = ++previewToken;
+    $('#lightbox-title').textContent = f.name;
+    $('#lightbox-drive').href = f.webViewLink || `https://drive.google.com/file/d/${f.id}/view`;
+    body.replaceChildren(el('div', { class: 'lb-msg', text: 'Caricamento…' }));
+    if (!dlg.open) dlg.showModal();
+
+    if (f.mimeType.startsWith('image/')) {
+      // Le immagini si scaricano con il token: funzionano anche senza cookie di terze parti.
+      authFetch(`${API}/files/${f.id}?${qs({ alt: 'media', supportsAllDrives: 'true' })}`)
+        .then((r) => r.blob())
+        .then((blob) => {
+          if (token !== previewToken) return;
+          previewUrl = URL.createObjectURL(blob);
+          body.replaceChildren(el('img', { src: previewUrl, alt: f.name }));
+        })
+        .catch((e) => { if (token === previewToken) body.replaceChildren(el('div', { class: 'lb-msg', text: e.message })); });
+    } else {
+      // Video e PDF: il player di Drive gestisce streaming e conversione dei formati.
+      body.replaceChildren(el('iframe', {
+        src: `https://drive.google.com/file/d/${f.id}/preview`,
+        allow: 'autoplay; fullscreen', allowfullscreen: true, title: f.name,
+      }));
+    }
+  }
+
+  // ================================================================ 10. INTERFACCIA
+  // Elemento trascinato internamente (spostamento tra colonne): { key, colKey, file }.
+  let dragged = null;
+  let lastMonth = null;
+
+  function appendRows(from, to) {
     const rows = $('#rows');
-    rows.textContent = '';
-    let lastMonth = null;
-    visibleDates().forEach((date, i) => {
+    for (let i = from; i < to; i++) {
+      const date = dateAt(i);
       const month = date.toLocaleDateString('it-IT', { month: 'long', year: 'numeric' });
-      if (month !== lastMonth) {
-        if (lastMonth !== null) rows.append(el('div', { class: 'month-sep', text: month }));
-        lastMonth = month;
-      }
+      if (i > 0 && month !== lastMonth) rows.append(el('div', { class: 'month-sep', text: month }));
+      lastMonth = month;
       rows.append(buildRow(date, i));
-    });
+    }
+  }
+
+  function renderTable() {
+    $('#rows').textContent = '';
+    lastMonth = null;
+    appendRows(0, dayCount);
+  }
+
+  function selectEl(options, label, onchange) {
+    const s = el('select', { 'aria-label': label, onchange: (e) => onchange(e.target.value) },
+      el('option', { value: '', text: `${label}…` }),
+      ...options.map((o) => el('option', { value: o, text: o })));
+    return s;
   }
 
   function buildRow(date, index) {
@@ -415,6 +754,15 @@
     const dayCell = el('div', { class: 'cell day' });
     const fileCells = {};
     for (const c of COLUMNS) fileCells[c.key] = buildFileCell(key, c);
+
+    // Dettagli del post (piattaforma / stato / caption), salvati in meta.json
+    const platform = selectEl(PLATFORMS, 'Piattaforma', (v) => updatePost(key, { platform: v }).catch(fail));
+    const status = selectEl(STATUSES, 'Stato', (v) => updatePost(key, { status: v }).catch(fail));
+    const caption = el('textarea', { rows: '2', placeholder: 'Caption del post…' });
+    caption.addEventListener('change', () => updatePost(key, { caption: caption.value }).catch(fail));
+    const details = el('details', { class: 'post-meta' },
+      el('summary', { text: 'Dettagli post' }),
+      el('div', { class: 'post-fields' }, platform, status, caption));
 
     const noteList = el('div', { class: 'note-list' });
     const ta = el('textarea', { rows: '1', placeholder: 'Aggiungi una nota…' });
@@ -430,18 +778,21 @@
     ta.addEventListener('input', () => autosize(ta));
     ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); } });
     send.addEventListener('click', submit);
-    const notesCell = el('div', { class: 'cell notes' }, noteList, el('div', { class: 'note-form' }, ta, send));
+    const notesCell = el('div', { class: 'cell notes' }, noteList, el('div', { class: 'note-form' }, ta, send), details);
 
     row.append(dayCell, ...COLUMNS.map((c) => fileCells[c.key].cell), notesCell);
-    d.ui = { date, index, dayCell, fileCells, noteList };
+    d.ui = { date, index, dayCell, fileCells, noteList, post: { platform, status, caption } };
 
     renderDay(key);
     COLUMNS.forEach((c) => renderFiles(key, c.key));
     renderNotes(key);
+    renderMeta(key);
     return row;
   }
 
   function autosize(ta) { ta.style.height = 'auto'; ta.style.height = `${ta.scrollHeight}px`; }
+
+  const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
 
   function buildFileCell(key, col) {
     const list = el('div', { class: 'file-list' });
@@ -450,24 +801,35 @@
     const add = el('button', { class: 'add', text: '+ Aggiungi file', onclick: () => input.click() });
     const cell = el('div', { class: 'cell files', title: `Trascina qui i file (${col.label})` }, list, add, input);
 
+    // Accetta sia file dal computer (upload) sia chip interni (spostamento).
+    const accepts = (e) => (dragged ? !(dragged.key === key && dragged.colKey === col.key) : hasFiles(e));
     let depth = 0;
-    cell.addEventListener('dragenter', (e) => { if (hasFiles(e)) { e.preventDefault(); depth++; cell.classList.add('drag'); } });
-    cell.addEventListener('dragover', (e) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
+    cell.addEventListener('dragenter', (e) => { if (accepts(e)) { e.preventDefault(); depth++; cell.classList.add('drag'); } });
+    cell.addEventListener('dragover', (e) => {
+      if (!accepts(e)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = dragged ? 'move' : 'copy';
+    });
     cell.addEventListener('dragleave', () => { if (--depth <= 0) { depth = 0; cell.classList.remove('drag'); } });
     cell.addEventListener('drop', (e) => {
-      if (!hasFiles(e)) return;
-      e.preventDefault(); depth = 0; cell.classList.remove('drag');
-      addFiles(key, col.key, e.dataTransfer.files);
+      depth = 0; cell.classList.remove('drag');
+      if (dragged) {
+        e.preventDefault();
+        const src = dragged; dragged = null;
+        moveFile(src, key, col.key);
+      } else if (hasFiles(e)) {
+        e.preventDefault();
+        addFiles(key, col.key, e.dataTransfer.files);
+      }
     });
     return { cell, list };
   }
-
-  const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
 
   function renderDay(key) {
     const d = day(key);
     if (!d.ui) return;
     const { date, index, dayCell } = d.ui;
+    const status = d.meta.post && d.meta.post.status;
     dayCell.textContent = '';
     dayCell.append(
       el('span', { class: 'wd', text: date.toLocaleDateString('it-IT', { weekday: 'long' }) }),
@@ -475,6 +837,7 @@
       el('span', { class: 'mon', text: date.toLocaleDateString('it-IT', { month: 'short', year: 'numeric' }) }),
       index === 0 ? el('span', { class: 'badge', text: 'Oggi' }) : null,
       index === 1 ? el('span', { class: 'badge soft', text: 'Domani' }) : null,
+      status ? el('span', { class: 'badge status', text: status }) : null,
       d.folderId ? el('a', {
         class: 'folder', target: '_blank', rel: 'noopener',
         href: `https://drive.google.com/drive/folders/${d.folderId}`, text: '📁 Apri cartella',
@@ -488,19 +851,32 @@
     const list = d.ui.fileCells[colKey].list;
     list.textContent = '';
     for (const f of d.files[colKey]) {
-      list.append(el('div', { class: 'chip' },
-        f.iconLink ? el('img', { src: f.iconLink, alt: '' }) : null,
-        el('a', { href: f.webViewLink || '#', target: '_blank', rel: 'noopener', title: f.name, text: f.name }),
-        el('span', { class: 'size', text: fmtSize(f.size) }),
-        el('button', { class: 'icon-btn', title: 'Sposta nel cestino', text: '✕', onclick: () => trashFile(key, colKey, f) }),
-      ));
+      const chip = el('div', {
+        class: 'chip' + (f._moving ? ' moving' : ''),
+        draggable: f._moving ? null : 'true',
+        ondragstart: (e) => {
+          dragged = { key, colKey, file: f };
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', f.name); // richiesto da Firefox per avviare il drag
+          chip.classList.add('dragging');
+        },
+        ondragend: () => { dragged = null; chip.classList.remove('dragging'); },
+      },
+        f.iconLink ? el('img', { src: f.iconLink, alt: '', draggable: 'false' }) : null,
+        el('a', { href: f.webViewLink || '#', target: '_blank', rel: 'noopener', title: `${f.name} — apri su Drive`, text: f.name, draggable: 'false' }),
+        el('span', { class: 'size', text: f._moving ? 'sposto…' : fmtSize(f.size) }),
+        canPreview(f) ? el('button', { class: 'icon-btn preview', title: 'Anteprima', 'aria-label': 'Anteprima', text: '▶', onclick: () => openPreview(f) }) : null,
+        el('button', { class: 'icon-btn', title: 'Sposta nel cestino', 'aria-label': 'Sposta nel cestino', text: '✕', onclick: () => trashFile(key, colKey, f) }),
+      );
+      list.append(chip);
     }
     for (const up of d.uploads[colKey]) {
       const bar = el('i');
+      const pct = el('span', { class: 'pct', text: `${Math.round(up.pct * 100)}%` });
       bar.style.width = `${Math.round(up.pct * 100)}%`;
-      up.bar = bar;
+      up.bar = bar; up.label = pct;
       list.append(el('div', { class: 'upload' },
-        el('div', { class: 'name', text: `⏫ ${up.file.name} · ${fmtSize(up.file.size)}` }),
+        el('div', { class: 'name' }, el('span', { text: `⏫ ${up.file.name} · ${fmtSize(up.file.size)}` }), pct),
         el('div', { class: 'bar' }, bar),
       ));
     }
@@ -511,14 +887,14 @@
     if (!d.ui) return;
     const list = d.ui.noteList;
     list.textContent = '';
-    for (const n of d.notes) {
+    for (const n of d.meta.notes) {
       const mine = n.email && me.email && n.email === me.email;
       list.append(el('div', { class: 'note' },
         el('div', { class: 'meta' },
           el('b', { text: n.author || n.email || 'Anonimo' }),
           el('span', { text: n.time ? fmtTime(n.time) : '' }),
           mine ? el('button', {
-            class: 'icon-btn', title: 'Elimina nota', text: '✕',
+            class: 'icon-btn', title: 'Elimina nota', 'aria-label': 'Elimina nota', text: '✕',
             onclick: async () => { if (confirm('Eliminare questa nota?')) { try { await deleteNote(key, n.id); } catch (e) { fail(e); } } },
           }) : null,
         ),
@@ -527,7 +903,18 @@
     }
   }
 
-  // ------------------------------------------------------------- avvio
+  /** Allinea i campi "Dettagli post" ai dati, senza toccare un campo mentre l'utente ci sta scrivendo. */
+  function renderMeta(key) {
+    const d = day(key);
+    if (!d.ui) return;
+    const post = d.meta.post || {};
+    for (const [name, field] of Object.entries(d.ui.post)) {
+      if (document.activeElement === field) continue;
+      field.value = post[name] || '';
+    }
+  }
+
+  // ================================================================ 11. AVVIO
   function show(screen) {
     for (const id of ['screen-setup', 'screen-login', 'screen-app']) $('#' + id).hidden = id !== screen;
     const inApp = screen === 'screen-app';
@@ -560,15 +947,21 @@
   function logout() {
     if (accessToken) google.accounts.oauth2.revoke(accessToken, () => {});
     accessToken = null;
+    clearInterval(refreshTimer);
     days.clear();
     show('screen-login');
   }
+
+  // Se il rinnovo silenzioso fallisce, torna al login (rifiuti di rete a parte).
+  window.addEventListener('unhandledrejection', (ev) => {
+    if (ev.reason instanceof SessionError) { ev.preventDefault(); fail(ev.reason); show('screen-login'); }
+  });
 
   let refreshTimer = null;
   function startAutoRefresh() {
     clearInterval(refreshTimer);
     const s = Number(CFG.AUTO_REFRESH_SECONDS) || 0;
-    if (s > 0) refreshTimer = setInterval(() => { if (!document.hidden && accessToken) sync(); }, s * 1000);
+    if (s > 0) refreshTimer = setInterval(() => { if (!document.hidden && accessToken) sync().catch(fail); }, s * 1000);
   }
 
   async function main() {
@@ -584,8 +977,20 @@
     initAuth();
     $('#btn-login').addEventListener('click', login);
     $('#btn-logout').addEventListener('click', logout);
-    $('#btn-refresh').addEventListener('click', sync);
-    $('#btn-more').addEventListener('click', () => { dayCount += PAGE_DAYS; renderTable(); sync(); });
+    $('#btn-refresh').addEventListener('click', () => sync());
+    $('#btn-more').addEventListener('click', () => {
+      // Aggiunge solo le nuove righe: le bozze nelle righe esistenti non si perdono.
+      const from = dayCount;
+      dayCount += MORE_DAYS;
+      appendRows(from, dayCount);
+      sync(new Set(visibleKeys().slice(from)));
+    });
+
+    // Lightbox: chiusura con X, clic sullo sfondo o Esc (gestito dal <dialog>).
+    const dlg = $('#lightbox');
+    $('#lightbox-close').addEventListener('click', () => dlg.close());
+    dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
+    dlg.addEventListener('close', closePreview);
   }
 
   main();
