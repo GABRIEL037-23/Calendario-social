@@ -28,7 +28,7 @@
 
   // ================================================================ 1. CONFIG E UTILITÀ
   const CFG = window.APP_CONFIG || {};
-  const ROOT = CFG.ROOT_FOLDER_ID;
+  const ROOT = normalizeFolderId(CFG.ROOT_FOLDER_ID);
   const SCOPES = 'https://www.googleapis.com/auth/drive';
   const API = 'https://www.googleapis.com/drive/v3';
   const UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3/files';
@@ -61,6 +61,23 @@
   const uid = () => (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2));
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const chunks = (arr, n) => Array.from({ length: Math.ceil(arr.length / n) }, (_, i) => arr.slice(i * n, i * n + n));
+
+  function normalizeFolderId(value) {
+    if (typeof value !== 'string') return '';
+    const input = value.trim();
+    if (!input) return '';
+    if (!/^https?:\/\//i.test(input)) return input;
+    try {
+      const url = new URL(input);
+      const match = url.hostname === 'drive.google.com' && url.pathname.match(/\/folders\/([^/]+)/);
+      return match ? decodeURIComponent(match[1]) : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  const cleanNullPlaceholder = (value) =>
+    typeof value === 'string' && /^(?:null)+$/i.test(value.trim()) ? '' : value;
 
   function el(tag, attrs = {}, ...children) {
     const n = document.createElement(tag);
@@ -589,11 +606,15 @@
     const base = emptyMeta();
     if (Array.isArray(raw)) return Object.assign(base, { notes: raw });
     if (raw && typeof raw === 'object') {
-      return Object.assign(base, raw, {
+      const normalized = Object.assign(base, raw, {
         version: 2,
         notes: Array.isArray(raw.notes) ? raw.notes : [],
         post: Object.assign(base.post, raw.post || {}),
       });
+      for (const field of ['platform', 'caption', 'status']) {
+        normalized.post[field] = cleanNullPlaceholder(normalized.post[field]);
+      }
+      return normalized;
     }
     return base;
   }
@@ -831,7 +852,8 @@
     const { date, index, dayCell } = d.ui;
     const status = d.meta.post && d.meta.post.status;
     dayCell.textContent = '';
-    dayCell.append(
+    // append() nativo scrive "null" per i figli null: vanno filtrati prima.
+    dayCell.append(...[
       el('span', { class: 'wd', text: date.toLocaleDateString('it-IT', { weekday: 'long' }) }),
       el('span', { class: 'num', text: String(date.getDate()) }),
       el('span', { class: 'mon', text: date.toLocaleDateString('it-IT', { month: 'short', year: 'numeric' }) }),
@@ -842,7 +864,7 @@
         class: 'folder', target: '_blank', rel: 'noopener',
         href: `https://drive.google.com/drive/folders/${d.folderId}`, text: '📁 Apri cartella',
       }) : null,
-    );
+    ].filter(Boolean));
   }
 
   function renderFiles(key, colKey) {

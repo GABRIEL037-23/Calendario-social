@@ -45,7 +45,7 @@ Tutti i dati (video e commenti) stanno su Drive: chiunque nel team acceda con il
 3. Apri la cartella e copia l'ID dall'indirizzo: `https://drive.google.com/drive/folders/`**`QUESTO_È_L_ID`**
 
 ### 5. Compila `config.js`
-Inserisci `CLIENT_ID` e `ROOT_FOLDER_ID`.
+Inserisci `CLIENT_ID` e `ROOT_FOLDER_ID`. Per quest'ultimo puoi incollare l'ID della cartella oppure il suo URL completo di Google Drive.
 
 ### 6. Avvia
 Fai doppio clic su **`avvia.bat`**. Il browser si apre su `http://localhost:8080`. Premi **Accedi con Google**.
