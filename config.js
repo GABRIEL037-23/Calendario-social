@@ -4,12 +4,12 @@
 window.APP_CONFIG = {
   // ID client OAuth creato su Google Cloud Console (tipo "Applicazione web").
   // Esempio: '1234567890-abcdefg.apps.googleusercontent.com'
-  CLIENT_ID: 'INSERISCI_QUI_IL_CLIENT_ID.apps.googleusercontent.com',
+  CLIENT_ID: '115340451030-lfgvk5ohba3g15i7ap3knjcv5opd6vik.apps.googleusercontent.com',
 
-  // ID della cartella condivisa su Google Drive dove verranno create le
-  // cartelle dei giorni. Lo trovi nell'URL della cartella:
+  // ID o URL della cartella condivisa su Google Drive dove verranno create le
+  // cartelle dei giorni. L'ID si trova nell'URL della cartella:
   // https://drive.google.com/drive/folders/QUESTO_E_L_ID
-  ROOT_FOLDER_ID: 'INSERISCI_QUI_L_ID_DELLA_CARTELLA',
+  ROOT_FOLDER_ID: 'https://drive.google.com/drive/folders/1UppvcEXMrtr1vB7F5LZp-DS3Z_ull5DM',
 
   // Quanti giorni caricare all'apertura (a partire da oggi). Meno giorni = meno chiamate a Drive.
   INITIAL_DAYS: 14,

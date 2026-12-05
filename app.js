@@ -117,6 +117,8 @@
 
   function fail(e) {
     console.error(e);
+    // La sessione scaduta ha il suo banner "Riconnetti": niente avvisi ripetuti.
+    if (e instanceof SessionError) return needReconnect();
     toast(e && e.message ? e.message : String(e), true);
   }
 
@@ -163,6 +165,9 @@
   let pending = null;
   let tokenPromise = null;
   let me = { name: '', email: '' };
+  let reconnectNeeded = false;
+  let askConsent = false;       // true se all'ultimo accesso mancava il permesso Drive
+  let chooseAccount = false;    // true dopo "Esci": permette di cambiare account
 
   class SessionError extends Error {}
 
@@ -174,6 +179,11 @@
         const p = pending; pending = null;
         if (!p) return;
         if (r.error) return p.reject(new Error(r.error_description || r.error));
+        if (!google.accounts.oauth2.hasGrantedAllScopes(r, SCOPES)) {
+          askConsent = true;
+          return p.reject(new Error('Permesso Google Drive non concesso: riprova e spunta la casella di accesso a Drive'));
+        }
+        askConsent = chooseAccount = false;
         accessToken = r.access_token;
         // Scade dopo ~1 ora: 60 secondi di margine per rinnovarlo prima.
         tokenExpiry = Date.now() + (Number(r.expires_in || 3600) - 60) * 1000;
@@ -204,11 +214,34 @@
 
   // Rinnovo silenzioso. Se fallisce (cookie bloccati, popup bloccato…) l'utente deve riaccedere.
   async function refreshToken() {
+    const expired = () => new SessionError('Sessione scaduta: premi "Riconnetti"');
+    // Dopo un fallimento non si riaprono popup da soli: serve il clic su "Riconnetti".
+    if (reconnectNeeded) throw expired();
     try {
       await requestToken('');
     } catch (e) {
-      throw new SessionError('Sessione scaduta: accedi di nuovo con Google');
+      needReconnect();
+      throw expired();
     }
+  }
+
+  function needReconnect() {
+    reconnectNeeded = true;
+    clearInterval(refreshTimer);
+    $('#reconnect').hidden = false;
+  }
+
+  // La pagina non viene ridisegnata: le bozze di note restano dove sono.
+  async function reconnect() {
+    try {
+      await requestToken(''); // chiamato dal clic, quindi il popup è consentito
+    } catch (e) {
+      return fail(e);
+    }
+    reconnectNeeded = false;
+    $('#reconnect').hidden = true;
+    startAutoRefresh();
+    await sync();
   }
 
   // ================================================================ 3. CLIENT DRIVE
@@ -218,7 +251,7 @@
   async function toError(res) {
     let msg = `Errore Google Drive (${res.status})`;
     try { const j = await res.json(); if (j.error && j.error.message) msg = j.error.message; } catch (_) {}
-    return new Error(msg);
+    return Object.assign(new Error(msg), { status: res.status });
   }
 
   /** 429, 5xx e 403 per limiti di frequenza sono temporanei e quindi ritentabili. */
@@ -526,12 +559,32 @@
   }
 
   // ================================================================ 7. FILE
+  let activeUploads = 0;
+  let wakeLock = null;
+
+  /** Tiene acceso lo schermo mentre si carica (dove il browser lo permette). */
+  async function keepAwake() {
+    try {
+      if (activeUploads > 0 && !wakeLock && navigator.wakeLock && !document.hidden) {
+        wakeLock = await navigator.wakeLock.request('screen');
+        wakeLock.addEventListener('release', () => { wakeLock = null; });
+      }
+      if (activeUploads === 0 && wakeLock) await wakeLock.release();
+    } catch (_) { /* non essenziale */ }
+  }
+  document.addEventListener('visibilitychange', keepAwake);
+  window.addEventListener('beforeunload', (e) => {
+    if (activeUploads > 0) { e.preventDefault(); e.returnValue = ''; }
+  });
+
   function addFiles(key, colKey, fileList) {
     const d = day(key);
     const queue = [...fileList].map((file) => ({ id: uid(), file, pct: 0, bar: null, label: null }));
     if (!queue.length) return;
     d.uploads[colKey].push(...queue);
     renderFiles(key, colKey);
+    activeUploads += queue.length;
+    keepAwake();
 
     (async () => {
       for (const up of queue) {
@@ -549,6 +602,8 @@
         } finally {
           d.uploads[colKey] = d.uploads[colKey].filter((u) => u !== up);
           renderFiles(key, colKey);
+          activeUploads--;
+          keepAwake();
         }
       }
     })();
@@ -581,6 +636,25 @@
       renderFiles(fromKey, fromCol);
       renderFiles(toKey, toCol);
     }
+  }
+
+  /** Alternativa al drag & drop per il touch: scelta di giorno e colonna. */
+  function openMove(key, colKey, file) {
+    const dlg = $('#move');
+    const daySel = $('#move-day');
+    const colSel = $('#move-col');
+    $('#move-title').textContent = file.name;
+    daySel.replaceChildren(...visibleKeys().map((k, i) => el('option', {
+      value: k, text: dateAt(i).toLocaleDateString('it-IT', { weekday: 'short', day: 'numeric', month: 'short' }),
+    })));
+    colSel.replaceChildren(...COLUMNS.map((c) => el('option', { value: c.key, text: c.label })));
+    daySel.value = key;
+    colSel.value = colKey;
+    dlg.returnValue = '';
+    dlg.onclose = () => {
+      if (dlg.returnValue === 'ok') moveFile({ key, colKey, file }, daySel.value, colSel.value);
+    };
+    dlg.showModal();
   }
 
   async function trashFile(key, colKey, f) {
@@ -787,7 +861,7 @@
 
     const noteList = el('div', { class: 'note-list' });
     const ta = el('textarea', { rows: '1', placeholder: 'Aggiungi una nota…' });
-    const send = el('button', { class: 'btn', title: 'Invia (Invio)', text: '➤' });
+    const send = el('button', { class: 'btn', title: 'Invia', 'aria-label': 'Invia nota', text: '➤' });
     const submit = async () => {
       const text = ta.value.trim();
       if (!text) return;
@@ -797,9 +871,9 @@
       ta.focus();
     };
     ta.addEventListener('input', () => autosize(ta));
-    ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); } });
+    ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !isTouch()) { e.preventDefault(); submit(); } });
     send.addEventListener('click', submit);
-    const notesCell = el('div', { class: 'cell notes' }, noteList, el('div', { class: 'note-form' }, ta, send), details);
+    const notesCell = el('div', { class: 'cell notes', 'data-label': 'Commenti e note' }, noteList, el('div', { class: 'note-form' }, ta, send), details);
 
     row.append(dayCell, ...COLUMNS.map((c) => fileCells[c.key].cell), notesCell);
     d.ui = { date, index, dayCell, fileCells, noteList, post: { platform, status, caption } };
@@ -811,6 +885,9 @@
     return row;
   }
 
+  // Sulla tastiera del telefono Invio va a capo: si invia con il pulsante.
+  const isTouch = () => matchMedia('(pointer: coarse)').matches;
+
   function autosize(ta) { ta.style.height = 'auto'; ta.style.height = `${ta.scrollHeight}px`; }
 
   const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
@@ -820,7 +897,7 @@
     const input = el('input', { type: 'file', multiple: true, accept: 'video/*,image/*', hidden: true });
     input.addEventListener('change', () => { addFiles(key, col.key, input.files); input.value = ''; });
     const add = el('button', { class: 'add', text: '+ Aggiungi file', onclick: () => input.click() });
-    const cell = el('div', { class: 'cell files', title: `Trascina qui i file (${col.label})` }, list, add, input);
+    const cell = el('div', { class: 'cell files', 'data-label': col.label, title: `Trascina qui i file (${col.label})` }, list, add, input);
 
     // Accetta sia file dal computer (upload) sia chip interni (spostamento).
     const accepts = (e) => (dragged ? !(dragged.key === key && dragged.colKey === col.key) : hasFiles(e));
@@ -888,6 +965,7 @@
         el('a', { href: f.webViewLink || '#', target: '_blank', rel: 'noopener', title: `${f.name} — apri su Drive`, text: f.name, draggable: 'false' }),
         el('span', { class: 'size', text: f._moving ? 'sposto…' : fmtSize(f.size) }),
         canPreview(f) ? el('button', { class: 'icon-btn preview', title: 'Anteprima', 'aria-label': 'Anteprima', text: '▶', onclick: () => openPreview(f) }) : null,
+        el('button', { class: 'icon-btn move', title: 'Sposta in…', 'aria-label': 'Sposta in…', text: '⇄', onclick: () => openMove(key, colKey, f) }),
         el('button', { class: 'icon-btn', title: 'Sposta nel cestino', 'aria-label': 'Sposta nel cestino', text: '✕', onclick: () => trashFile(key, colKey, f) }),
       );
       list.append(chip);
@@ -941,19 +1019,46 @@
     for (const id of ['screen-setup', 'screen-login', 'screen-app']) $('#' + id).hidden = id !== screen;
     const inApp = screen === 'screen-app';
     for (const id of ['btn-refresh', 'btn-root', 'user', 'btn-logout']) $('#' + id).hidden = !inApp;
+    if (!inApp) $('#reconnect').hidden = true;
   }
 
-  function waitForGoogle() {
-    return new Promise((resolve) => {
-      const check = () => (window.google && google.accounts && google.accounts.oauth2) ? resolve() : setTimeout(check, 50);
+  function waitForGoogle(timeout = 15000) {
+    return new Promise((resolve, reject) => {
+      const start = Date.now();
+      const check = () => {
+        if (window.google && google.accounts && google.accounts.oauth2) return resolve();
+        if (Date.now() - start > timeout) return reject(new Error('Accesso Google non caricato: controlla la connessione (o il blocco pubblicità) e ricarica la pagina'));
+        setTimeout(check, 50);
+      };
       check();
     });
   }
 
+  /** Messaggio chiaro subito, invece di un calendario vuoto, se l'account non può usare la cartella. */
+  async function checkRootAccess(email) {
+    let f;
+    try {
+      f = await api(`/files/${encodeURIComponent(ROOT)}`, { params: { fields: 'mimeType,trashed,capabilities(canAddChildren)' } });
+    } catch (e) {
+      if (e.status === 404) throw new Error(`${email} non ha accesso alla cartella del team: chiedi di condividerla come Editor`);
+      throw e;
+    }
+    if (f.mimeType !== FOLDER_MIME || f.trashed) throw new Error('ROOT_FOLDER_ID non indica una cartella valida: controlla config.js');
+    if (!f.capabilities || !f.capabilities.canAddChildren) throw new Error(`${email} può solo leggere la cartella del team: serve il ruolo Editor`);
+  }
+
   async function login() {
     try {
-      await requestToken('');
+      await requestToken(askConsent ? 'consent' : chooseAccount ? 'select_account' : '');
+      reconnectNeeded = false;
       const about = await api('/about', { params: { fields: 'user(displayName,emailAddress)' } });
+      try {
+        await checkRootAccess(about.user.emailAddress);
+      } catch (e) {
+        accessToken = null;
+        chooseAccount = true; // al prossimo tentativo si può scegliere un altro account
+        throw e;
+      }
       me = { name: about.user.displayName, email: about.user.emailAddress };
       $('#user').textContent = me.name;
       $('#btn-root').href = `https://drive.google.com/drive/folders/${ROOT}`;
@@ -966,9 +1071,12 @@
     }
   }
 
+  // Niente revoca: il permesso resta concesso e al rientro non va ridato.
   function logout() {
-    if (accessToken) google.accounts.oauth2.revoke(accessToken, () => {});
+    if (activeUploads > 0 && !confirm('Ci sono caricamenti in corso. Uscire comunque?')) return;
     accessToken = null;
+    me = { name: '', email: '' };
+    chooseAccount = true;
     clearInterval(refreshTimer);
     days.clear();
     show('screen-login');
@@ -976,17 +1084,48 @@
 
   // Se il rinnovo silenzioso fallisce, torna al login (rifiuti di rete a parte).
   window.addEventListener('unhandledrejection', (ev) => {
-    if (ev.reason instanceof SessionError) { ev.preventDefault(); fail(ev.reason); show('screen-login'); }
+    if (ev.reason instanceof SessionError) { ev.preventDefault(); needReconnect(); }
   });
 
   let refreshTimer = null;
   function startAutoRefresh() {
     clearInterval(refreshTimer);
     const s = Number(CFG.AUTO_REFRESH_SECONDS) || 0;
-    if (s > 0) refreshTimer = setInterval(() => { if (!document.hidden && accessToken) sync().catch(fail); }, s * 1000);
+    if (s > 0) refreshTimer = setInterval(() => {
+      if (document.hidden || !accessToken) return;
+      // A token scaduto il timer non tenta popup (il browser li bloccherebbe).
+      if (Date.now() > tokenExpiry) needReconnect(); else sync().catch(fail);
+    }, s * 1000);
+  }
+
+  // ---------------------------------------------------------------- PWA
+  function initPwa() {
+    if ('serviceWorker' in navigator && window.isSecureContext) {
+      navigator.serviceWorker.register('sw.js').catch((e) => console.warn('Service worker non registrato', e));
+    }
+    const btn = $('#btn-install');
+    const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+    if (standalone) return;
+    // Android e PC (Chrome/Edge): installazione con un clic.
+    let promptEvent = null;
+    window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); promptEvent = e; btn.hidden = false; });
+    window.addEventListener('appinstalled', () => { btn.hidden = true; });
+    // iPhone/iPad non hanno il prompt: si mostrano le istruzioni.
+    const ios = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    if (ios) btn.hidden = false;
+    btn.addEventListener('click', async () => {
+      if (!promptEvent) return $('#ios-help').showModal();
+      promptEvent.prompt();
+      await promptEvent.userChoice;
+      promptEvent = null;
+      btn.hidden = true;
+    });
   }
 
   async function main() {
+    initPwa();
+    // L'intestazione della tabella si ferma sotto la barra, qualunque sia la sua altezza.
+    new ResizeObserver(() => document.documentElement.style.setProperty('--topbar-h', `${$('.topbar').offsetHeight}px`)).observe($('.topbar'));
     const configured = CFG.CLIENT_ID && !CFG.CLIENT_ID.startsWith('INSERISCI') && ROOT && !ROOT.startsWith('INSERISCI');
     if (!configured) return show('screen-setup');
     if (location.protocol === 'file:') {
@@ -995,8 +1134,12 @@
       return;
     }
     show('screen-login');
-    await waitForGoogle();
+    const loginBtn = $('#btn-login');
+    loginBtn.disabled = true;
+    try { await waitForGoogle(); } catch (e) { return fail(e); }
     initAuth();
+    loginBtn.disabled = false;
+    $('#btn-reconnect').addEventListener('click', reconnect);
     $('#btn-login').addEventListener('click', login);
     $('#btn-logout').addEventListener('click', logout);
     $('#btn-refresh').addEventListener('click', () => sync());

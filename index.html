@@ -2,7 +2,16 @@
 <html lang="it">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#181b20" media="(prefers-color-scheme: dark)">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Piano Post">
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <meta name="robots" content="noindex">
   <title>Piano Post</title>
   <link rel="stylesheet" href="style.css">
   <script src="https://accounts.google.com/gsi/client" async defer></script>
@@ -16,12 +25,18 @@
     </div>
     <div class="top-actions">
       <span id="status" class="status"></span>
+      <button id="btn-install" class="btn ghost" hidden>⤓ Installa</button>
       <button id="btn-refresh" class="btn ghost" hidden title="Ricarica da Google Drive">⟳ Aggiorna</button>
       <a id="btn-root" class="btn ghost" hidden target="_blank" rel="noopener" title="Apri la cartella condivisa">📁 Cartella Drive</a>
       <span id="user" class="user" hidden></span>
       <button id="btn-logout" class="btn ghost" hidden>Esci</button>
     </div>
   </header>
+
+  <div id="reconnect" class="reconnect" role="alert" hidden>
+    <span>Sessione Google scaduta.</span>
+    <button id="btn-reconnect" class="btn primary">Riconnetti</button>
+  </div>
 
   <main>
     <!-- Configurazione mancante -->
@@ -70,6 +85,27 @@
       <button id="lightbox-close" class="btn ghost" aria-label="Chiudi anteprima">✕</button>
     </div>
     <div id="lightbox-body" class="lb-body"></div>
+  </dialog>
+
+  <!-- Spostamento file (alternativa al trascinamento) -->
+  <dialog id="move" class="sheet" aria-labelledby="move-title">
+    <form method="dialog">
+      <strong id="move-title"></strong>
+      <label>Giorno <select id="move-day"></select></label>
+      <label>Colonna <select id="move-col"></select></label>
+      <div class="sheet-actions">
+        <button class="btn" value="">Annulla</button>
+        <button class="btn primary" value="ok">Sposta</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="ios-help" class="sheet" aria-labelledby="ios-title">
+    <form method="dialog">
+      <strong id="ios-title">Installa su iPhone o iPad</strong>
+      <p>Tocca <b>Condividi</b> nel browser, poi <b>Aggiungi alla schermata Home</b>.</p>
+      <div class="sheet-actions"><button class="btn primary">Ho capito</button></div>
+    </form>
   </dialog>
 
   <div id="toasts" class="toasts"></div>

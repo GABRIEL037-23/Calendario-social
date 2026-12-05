@@ -1,4 +1,19 @@
-﻿node_modules/
+# Segreti e configurazioni locali
 .env
-.env.local
-.claude/settings.local.json
+.env.*
+client_secret*.json
+
+# Strumenti di sviluppo e assistenti AI
+.agent/
+.agents/
+.claude/
+.gemini/
+.impeccable/
+
+# File temporanei e di sistema
+node_modules/
+__pycache__/
+*.log
+Thumbs.db
+desktop.ini
+.DS_Store

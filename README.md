@@ -67,6 +67,24 @@ Ogni collega può usare l'app in due modi:
 - copia questa cartella sul proprio PC e avvia `avvia.bat` (deve avere Python installato);
 - oppure pubblichi l'app online (GitHub Pages, Netlify…) e aggiungi quell'indirizzo alle **Origini JavaScript autorizzate** del passo 3.
 
+## Pubblicazione per il team (HTTPS)
+Serve per usare l'app dai telefoni e installarla.
+
+1. L'app è pubblicata con **GitHub Pages**: nelle impostazioni del repository, **Settings → Pages → Source** deve essere **GitHub Actions**. Ogni push su `main` aggiorna il sito (`.github/workflows/pages.yml` pubblica solo i file dell'app).
+2. In Google Cloud, aggiungi `https://gabriel037-23.github.io` alle **Origini JavaScript autorizzate** (senza percorso né `/` finale).
+3. Aggiungi ogni collega agli **Utenti di test** e condividi la cartella Drive con il ruolo **Editor**.
+
+In modalità "Test" Google fa scadere l'autorizzazione dopo 7 giorni: va riconfermata. La sessione dura circa un'ora; alla scadenza compare **Riconnetti**.
+
+## Installazione come app
+- **PC (Chrome, Edge)** e **Android (Chrome)**: pulsante **⤓ Installa**, oppure la voce "Installa app" nel menu del browser.
+- **iPhone e iPad**: apri l'indirizzo in Safari, tocca **Condividi → Aggiungi alla schermata Home**.
+
+Durante i caricamenti dal telefono tieni l'app aperta in primo piano.
+
+## Provare sul telefono senza pubblicare
+L'accesso Google non funziona dall'indirizzo di rete locale (`http://192.168.…`). Su Android puoi collegare il telefono via USB, aprire `chrome://inspect` sul PC, attivare **Port forwarding** per `8080 → localhost:8080` e visitare `http://localhost:8080` sul telefono. Per iPhone serve l'indirizzo HTTPS.
+
 ## File del progetto
 | File | Contenuto |
 |---|---|
@@ -75,3 +93,4 @@ Ogni collega può usare l'app in due modi:
 | `app.js` | logica: accesso Google, calendario, upload, drag & drop, anteprima, note e metadati |
 | `config.js` | le tue impostazioni |
 | `avvia.bat` | avvia il server locale |
+| `manifest.json`, `sw.js`, `icons/` | installazione come app (PWA) |
