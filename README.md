@@ -76,6 +76,12 @@ Serve per usare l'app dai telefoni e installarla.
 
 In modalità "Test" Google fa scadere l'autorizzazione dopo 7 giorni: va riconfermata. La sessione dura circa un'ora; alla scadenza compare **Riconnetti**.
 
+## Accesso e sessione
+- Il token Google (validità circa 1 ora) e l'email restano salvati **su ogni dispositivo**: riaprendo l'app entri senza rifare l'accesso.
+- Negli ultimi 5 minuti l'app prova a rinnovarlo da sola. Se il browser lo impedisce, alla scadenza compare **Riconnetti** (o **Continua come …** all'apertura): un tocco e si rientra.
+- **Esci** cancella la sessione dal dispositivo e revoca il token, quindi serve a cambiare account; al prossimo accesso Google chiede di nuovo il consenso.
+- Su un dispositivo condiviso usa sempre **Esci**.
+
 ## Installazione come app
 - **PC (Chrome, Edge)** e **Android (Chrome)**: pulsante **⤓ Installa**, oppure la voce "Installa app" nel menu del browser.
 - **iPhone e iPad**: apri l'indirizzo in Safari, tocca **Condividi → Aggiungi alla schermata Home**.

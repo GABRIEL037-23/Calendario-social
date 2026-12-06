@@ -214,6 +214,8 @@ code { background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
 .lb-msg { color: #ddd; padding: 40px 16px; text-align: center; }
 
 /* ---------- Riconnessione e finestre ---------- */
+.login-note { color: var(--muted); }
+#btn-login { max-width: 100%; overflow-wrap: anywhere; }
 .reconnect {
   position: fixed; left: 50%; transform: translateX(-50%); z-index: 40;
   bottom: calc(16px + env(safe-area-inset-bottom));

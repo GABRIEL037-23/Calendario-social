@@ -166,10 +166,34 @@
   let tokenPromise = null;
   let me = { name: '', email: '' };
   let reconnectNeeded = false;
+  let renewTried = 0;           // scadenza del token per cui il rinnovo silenzioso anticipato è già stato tentato
+  let tokenWatch = null;
   let askConsent = false;       // true se all'ultimo accesso mancava il permesso Drive
   let chooseAccount = false;    // true dopo "Esci": permette di cambiare account
 
   class SessionError extends Error {}
+
+  // Sessione salvata sul dispositivo: { access_token, expires_at, user_email, user_name }.
+  // Il token dura circa un'ora e vale solo per questo dispositivo; "Esci" lo cancella e lo revoca.
+  const AUTH_KEY = 'piano-post.auth';
+  const TOKEN_MARGIN = 5 * 60 * 1000;   // sotto questa soglia il token salvato non viene riusato e si rinnova
+  const TOKEN_HARD_MARGIN = 60 * 1000;  // sotto questa soglia le richieste a Drive non lo usano più
+  const tokenFresh = () => !!accessToken && Date.now() < tokenExpiry - TOKEN_MARGIN;
+  const tokenUsable = () => !!accessToken && Date.now() < tokenExpiry - TOKEN_HARD_MARGIN;
+
+  function loadAuth() {
+    try { const a = JSON.parse(localStorage.getItem(AUTH_KEY)); return a && typeof a === 'object' ? a : null; } catch (_) { return null; }
+  }
+  function saveAuth() {
+    try {
+      localStorage.setItem(AUTH_KEY, JSON.stringify({
+        access_token: accessToken, expires_at: tokenExpiry, user_email: me.email, user_name: me.name,
+      }));
+    } catch (_) { /* storage bloccato: l'app funziona, ma senza sessione salvata */ }
+  }
+  function clearAuth() { try { localStorage.removeItem(AUTH_KEY); } catch (_) {} }
+  /** Toglie solo il token: l'email resta, così il prossimo accesso è un solo tocco. */
+  function dropToken() { accessToken = null; tokenExpiry = 0; saveAuth(); }
 
   function initAuth() {
     tokenClient = google.accounts.oauth2.initTokenClient({
@@ -185,8 +209,8 @@
         }
         askConsent = chooseAccount = false;
         accessToken = r.access_token;
-        // Scade dopo ~1 ora: 60 secondi di margine per rinnovarlo prima.
-        tokenExpiry = Date.now() + (Number(r.expires_in || 3600) - 60) * 1000;
+        tokenExpiry = Date.now() + Number(r.expires_in || 3600) * 1000; // scadenza esatta (~1 ora)
+        saveAuth();
         p.resolve();
       },
       error_callback: (e) => {
@@ -202,14 +226,14 @@
     tokenPromise = new Promise((resolve, reject) => {
       pending = { resolve, reject };
       const cfg = { prompt };
-      if (me.email) cfg.login_hint = me.email; // aiuta il rinnovo silenzioso
+      if (me.email) cfg.login_hint = me.email; // rinnovo silenzioso sull'account già usato
       tokenClient.requestAccessToken(cfg);
     }).finally(() => { tokenPromise = null; });
     return tokenPromise;
   }
 
   async function ensureToken() {
-    if (!accessToken || Date.now() > tokenExpiry) await refreshToken();
+    if (!tokenUsable()) await refreshToken();
   }
 
   // Rinnovo silenzioso. Se fallisce (cookie bloccati, popup bloccato…) l'utente deve riaccedere.
@@ -231,10 +255,35 @@
     $('#reconnect').hidden = false;
   }
 
+  /**
+   * Rinnovo silenzioso anticipato: negli ultimi 5 minuti di validità prova UNA volta a ottenere un
+   * nuovo token con login_hint, senza schermate. Il browser può bloccarlo se non parte da un tocco:
+   * in quel caso si continua col token attuale e, solo alla scadenza, compare "Riconnetti".
+   */
+  async function checkToken() {
+    if (!accessToken || reconnectNeeded || document.hidden) return;
+    if (tokenFresh() || renewTried === tokenExpiry) {
+      if (!tokenUsable()) needReconnect();
+      return;
+    }
+    renewTried = tokenExpiry;
+    try { await requestToken(''); } catch (_) { if (!tokenUsable()) needReconnect(); }
+  }
+  function startTokenWatch() {
+    clearInterval(tokenWatch);
+    tokenWatch = setInterval(checkToken, 30 * 1000);
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) checkToken(); });
+
   // La pagina non viene ridisegnata: le bozze di note restano dove sono.
   async function reconnect() {
     try {
       await requestToken(''); // chiamato dal clic, quindi il popup è consentito
+      const about = await api('/about', { params: { fields: 'user(emailAddress)' } });
+      if (me.email && about.user.emailAddress !== me.email) {
+        dropToken();
+        throw new Error(`Hai scelto un altro account (${about.user.emailAddress}): usa "Esci" per cambiare account`);
+      }
     } catch (e) {
       return fail(e);
     }
@@ -1047,39 +1096,67 @@
     if (!f.capabilities || !f.capabilities.canAddChildren) throw new Error(`${email} può solo leggere la cartella del team: serve il ruolo Editor`);
   }
 
-  async function login() {
+  /** Con un token valido: verifica l'account e la cartella, poi apre il calendario. */
+  async function enterApp() {
+    try {
+      const about = await api('/about', { params: { fields: 'user(displayName,emailAddress)' } });
+      await checkRootAccess(about.user.emailAddress);
+      me = { name: about.user.displayName, email: about.user.emailAddress };
+    } catch (e) {
+      // Sessione non valida: si tiene l'email. Account senza accesso: si cancella tutto.
+      if (e instanceof SessionError) dropToken();
+      else { accessToken = null; tokenExpiry = 0; me = { name: '', email: '' }; chooseAccount = true; clearAuth(); }
+      throw e;
+    }
+    saveAuth();
+    reconnectNeeded = false;
+    renewTried = 0;
+    $('#user').textContent = me.name;
+    $('#btn-root').href = `https://drive.google.com/drive/folders/${ROOT}`;
+    show('screen-app');
+    renderTable();
+    startTokenWatch();
+    await sync();
+    startAutoRefresh();
+  }
+
+  /** `silent`: nessun messaggio d'errore (rinnovo automatico all'apertura). Restituisce true se è entrato. */
+  async function login(silent = false) {
     try {
       await requestToken(askConsent ? 'consent' : chooseAccount ? 'select_account' : '');
-      reconnectNeeded = false;
-      const about = await api('/about', { params: { fields: 'user(displayName,emailAddress)' } });
-      try {
-        await checkRootAccess(about.user.emailAddress);
-      } catch (e) {
-        accessToken = null;
-        chooseAccount = true; // al prossimo tentativo si può scegliere un altro account
-        throw e;
-      }
-      me = { name: about.user.displayName, email: about.user.emailAddress };
-      $('#user').textContent = me.name;
-      $('#btn-root').href = `https://drive.google.com/drive/folders/${ROOT}`;
-      show('screen-app');
-      renderTable();
-      await sync();
-      startAutoRefresh();
+      await enterApp();
+      return true;
     } catch (e) {
-      fail(e);
+      if (!silent) fail(e);
+      return false;
     }
   }
 
-  // Niente revoca: il permesso resta concesso e al rientro non va ridato.
+  /** Schermata di accesso: se si conosce l'account, il pulsante lo propone. */
+  function showLogin(note) {
+    const note$ = $('#login-note');
+    note$.textContent = note || '';
+    note$.hidden = !note;
+    $('#btn-login').textContent = me.email ? `Continua come ${me.email}` : 'Accedi con Google';
+    show('screen-login');
+  }
+
+  // "Esci / Cambia account": cancella la sessione salvata e revoca il token.
+  // La revoca toglie il permesso dell'app a quell'account: al prossimo accesso Google chiede di nuovo il consenso.
   function logout() {
     if (activeUploads > 0 && !confirm('Ci sono caricamenti in corso. Uscire comunque?')) return;
+    const token = accessToken;
+    if (token) google.accounts.oauth2.revoke(token, () => {});
     accessToken = null;
+    tokenExpiry = 0;
     me = { name: '', email: '' };
-    chooseAccount = true;
+    clearAuth();
+    chooseAccount = true; // al prossimo accesso si sceglie l'account
+    reconnectNeeded = false;
     clearInterval(refreshTimer);
+    clearInterval(tokenWatch);
     days.clear();
-    show('screen-login');
+    showLogin();
   }
 
   // Se il rinnovo silenzioso fallisce, torna al login (rifiuti di rete a parte).
@@ -1094,7 +1171,7 @@
     if (s > 0) refreshTimer = setInterval(() => {
       if (document.hidden || !accessToken) return;
       // A token scaduto il timer non tenta popup (il browser li bloccherebbe).
-      if (Date.now() > tokenExpiry) needReconnect(); else sync().catch(fail);
+      if (!tokenUsable()) needReconnect(); else sync().catch(fail);
     }, s * 1000);
   }
 
@@ -1139,8 +1216,8 @@
     try { await waitForGoogle(); } catch (e) { return fail(e); }
     initAuth();
     loginBtn.disabled = false;
+    $('#btn-login').addEventListener('click', () => login());
     $('#btn-reconnect').addEventListener('click', reconnect);
-    $('#btn-login').addEventListener('click', login);
     $('#btn-logout').addEventListener('click', logout);
     $('#btn-refresh').addEventListener('click', () => sync());
     $('#btn-more').addEventListener('click', () => {
@@ -1156,6 +1233,23 @@
     $('#lightbox-close').addEventListener('click', () => dlg.close());
     dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
     dlg.addEventListener('close', closePreview);
+
+    // Sessione salvata su questo dispositivo: riuso del token o rinnovo senza passare dal login.
+    const saved = loadAuth();
+    if (saved && saved.user_email) {
+      me = { name: saved.user_name || '', email: saved.user_email };
+      showLogin();
+      if (saved.access_token && Number(saved.expires_at) - Date.now() > TOKEN_MARGIN) {
+        accessToken = saved.access_token;
+        tokenExpiry = Number(saved.expires_at);
+        try { return await enterApp(); } catch (e) { if (!(e instanceof SessionError)) fail(e); showLogin(); return; }
+      }
+      loginBtn.disabled = true;
+      loginBtn.textContent = 'Accesso in corso…';
+      const ok = await login(true);   // rinnovo silenzioso con login_hint
+      loginBtn.disabled = false;
+      if (!ok) showLogin('Sessione scaduta: tocca il pulsante per ricollegarti.');
+    }
   }
 
   main();
